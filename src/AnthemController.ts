@@ -1,8 +1,13 @@
-import { TypedEmitter } from 'tiny-typed-emitter';
+import { EventEmitter } from 'node:events';
+import { ResponseFramer, validateReply } from './protocol';
+import { capabilities } from './capabilities';
+import { CommandTransactions } from './transactions';
 import net = require('net');
 
 export interface AnthemControllerEvent {
     'ControllerReadyForOperation': () => void;
+    'ModelDetected': (model: AnthemReceiverModel) => void;
+    'ControllerUnavailable': () => void;
     'PanelBrightnessChange': (Brightness: number) => void;
     'ZonePowerChange': (Zone: number, Power: boolean) => void;
     'ZoneMutedChange': (Zone: number, Muted:boolean)=> void;
@@ -152,6 +157,9 @@ export class AnthemZone{
   private ActiveInputARCEnabled = false;
   private IsPowered = false;
   private PowerConfigured = false;
+  private MutedConfigured = false;
+  private InputConfigured = false;
+  private VolumeConfigured = false;
   private VolumePercentage = 0;
   private Volume = 0;
   private AudioListeningMode = AnthemAudioListeningMode.NONE;
@@ -169,6 +177,7 @@ export class AnthemZone{
 
   SetIsMuted(Muted:boolean){
     this.IsMuted = Muted;
+    this.MutedConfigured = true;
   }
 
   GetIsPowered():boolean{
@@ -176,6 +185,12 @@ export class AnthemZone{
   }
 
   SetIsPowered(Powered: boolean){
+    if(!Powered) {
+      this.MutedConfigured = this.InputConfigured = this.VolumeConfigured = false;
+      this.IsMuted = this.ActiveInputARCEnabled = false;
+      this.VolumePercentage = this.Volume = 0;
+      this.AudioListeningMode = AnthemAudioListeningMode.NONE;
+    }
     this.IsPowered = Powered;
     this.PowerConfigured = true;
   }
@@ -190,6 +205,7 @@ export class AnthemZone{
 
   SetActiveInput(ActiveInput: number){
     this.ActiveInput = ActiveInput;
+    this.InputConfigured = true;
   }
 
   GetARCConfigured():boolean{
@@ -222,10 +238,18 @@ export class AnthemZone{
 
   SetVolume(Volume:number){
     this.Volume = Volume;
+    this.VolumeConfigured = true;
   }
 
   IsZoneConfigured():boolean{
-    return this.PowerConfigured;
+    return this.PowerConfigured && (!this.IsPowered || (this.MutedConfigured && this.InputConfigured && this.VolumeConfigured));
+  }
+
+  Reset(){
+    this.PowerConfigured = this.MutedConfigured = this.InputConfigured = this.VolumeConfigured = false;
+    this.IsPowered = this.IsMuted = this.ActiveInputARCEnabled = false;
+    this.ActiveInput = this.VolumePercentage = this.Volume = 0;
+    this.AudioListeningMode = AnthemAudioListeningMode.NONE;
   }
 
   SetALM(AudioListeningMode:number){
@@ -237,7 +261,7 @@ export class AnthemZone{
   }
 }
 
-export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
+export class AnthemController extends EventEmitter {
 
     private Host = '';
     private Port = 14999;
@@ -250,55 +274,238 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     private ConfigMenuDisplayVisible = false;
     PanelBrightness = 0;
     private SocketTimeout = 300000; // 5 minutes
+    private MaxVolumeDb = 10;
+    private UseHomeKitDbVolumeMapping = false;
 
     SerialNumber = '';
     SoftwareVersion = '';
     ReceiverModel = AnthemReceiverModel.Undefined;
 
-    constructor() {
+    private readonly Framer = new ResponseFramer();
+    private Stopped = true;
+    private ConnectionFailed = true;
+    private Connected = false;
+    private RetryAttempt = 0;
+    private ReconnectTimer?: ReturnType<typeof setTimeout>;
+    private HandshakeTimer?: ReturnType<typeof setTimeout>;
+    private KeepAliveTimer?: ReturnType<typeof setTimeout>;
+    private StableTimer?: ReturnType<typeof setTimeout>;
+    private CapturedCommands?: string[];
+    private readonly Transactions: CommandTransactions;
+
+    constructor(private readonly Timing = { connect: 10000, handshake: 30000, idle: 300000, keepalive: 150000, reconnect: 3000, maxReconnect: 60000, command: 7000 }) {
       super();
 
       // Need to add more possible EventEmitter lsteners if all accessories are active
-      this.setMaxListeners(15);
+      this.setMaxListeners(32);
+      this.Transactions = new CommandTransactions(commands => this.WriteCommands(commands), () => this.IsReady(), this.Timing.command, 16,
+        () => this.Disconnect('Receiver command confirmation timed out'));
+    }
+
+    private Clamp(Value:number, Min:number, Max:number):number{
+      return Math.min(Max, Math.max(Min, Value));
+    }
+
+    private GetReceiverDbFromPercent(ReceiverPercent:number):number{
+      const Percent = this.Clamp(Math.round(ReceiverPercent), 0, 100);
+
+      if(Percent === 0){
+        return -90;
+      }
+
+      if(Percent <= 4){
+        return -90 + (Percent * 4);
+      }
+
+      if(Percent <= 13){
+        return -71 + ((Percent - 5) * 3);
+      }
+
+      if(Percent === 14){
+        return -47;
+      }
+
+      if(Percent <= 30){
+        return -45 + (Percent - 15);
+      }
+
+      return -24.5 + ((Percent - 31) * 0.5);
+    }
+
+    private GetHomeKitVolumeFromDb(DbValue:number):number{
+      const MinDb = -89.5;
+      const MaxDb = this.MaxVolumeDb;
+
+      if(DbValue <= MinDb){
+        return 1;
+      }
+
+      if(DbValue >= MaxDb){
+        return 100;
+      }
+
+      if(MaxDb <= MinDb){
+        return 100;
+      }
+
+      const Normalized = (DbValue - MinDb) / (MaxDb - MinDb);
+      return this.Clamp(Math.round(1 + (Normalized * 99)), 1, 100);
+    }
+
+    private GetDbFromHomeKitVolume(HomeKitVolumePercent:number):number{
+      const MinDb = -89.5;
+      const MaxDb = this.MaxVolumeDb;
+      const VolumePercent = this.Clamp(Math.round(HomeKitVolumePercent), 1, 100);
+
+      if(MaxDb <= MinDb){
+        return MinDb;
+      }
+
+      const Normalized = (VolumePercent - 1) / 99;
+      const RawDb = MinDb + ((MaxDb - MinDb) * Normalized);
+      return Math.round(RawDb * 2) / 2;
+    }
+
+    SetMaxVolumeDB(MaxVolumeDb:number|undefined){
+      if(MaxVolumeDb === undefined || MaxVolumeDb === null){
+        this.UseHomeKitDbVolumeMapping = false;
+        this.MaxVolumeDb = 10;
+        return;
+      }
+
+      this.MaxVolumeDb = this.Clamp(MaxVolumeDb, -89.5, 10);
+      this.UseHomeKitDbVolumeMapping = true;
     }
 
     Connect(Host: string, Port:number){
-
-      this.Client = new net.Socket();
-      this.Client.setTimeout(this.SocketTimeout);
-
+      this.Stop();
       this.Host = Host;
       this.Port = Port;
+      this.Stopped = false;
+      this.RetryAttempt = 0;
+      this.OpenConnection();
+    }
 
-      this.Client.on('data', (data) => {
-        this.AnalyseResponse(data);
+    private OpenConnection(){
+      if(this.Stopped) return;
+      this.ConnectionFailed = false;
+      this.Connected = false;
+      this.CurrentState = ControllerState.Idle;
+      this.CommandArray = [];
+      this.Framer.reset();
+      this.SerialNumber = this.SoftwareVersion = '';
+      this.ReceiverModel = AnthemReceiverModel.Undefined;
+      this.InputNameArrayOld = this.InputNameArray;
+      this.InputNameArray = [];
+      for(const zone of Object.values(this.Zones)) zone.Reset();
+      const client = new net.Socket();
+      this.Client = client;
+      client.setTimeout(this.Timing.connect);
+      const current = () => client === this.Client && !this.Stopped && !this.ConnectionFailed;
+      client.on('data', data => { if(current()) this.AnalyseResponse(data); });
+      client.on('error', error => { if(current()) this.Disconnect(error.message); });
+      client.on('timeout', () => { if(current()) this.Disconnect('Receiver connection timed out'); });
+      client.on('end', () => { if(current()) this.Disconnect('Receiver closed the connection'); });
+      client.on('close', () => { if(current()) this.Disconnect('Receiver connection closed'); });
+      try {
+        client.connect(this.Port, this.Host, () => {
+          if(!current()) return;
+          this.Connected = true;
+          client.setTimeout(this.Timing.idle);
+          this.HandshakeTimer = setTimeout(() => this.Disconnect('Receiver initialization timed out'), this.Timing.handshake);
+          this.GetModel();
+        });
+      } catch(error) {
+        this.Disconnect(error instanceof Error ? error.message : 'Could not connect');
+      }
+    }
+
+    private ClearTimers(){
+      clearTimeout(this.ReconnectTimer);
+      clearTimeout(this.HandshakeTimer);
+      clearTimeout(this.KeepAliveTimer);
+      clearTimeout(this.StableTimer);
+      this.ReconnectTimer = this.HandshakeTimer = this.KeepAliveTimer = this.StableTimer = undefined;
+    }
+
+    private Disconnect(message: string){
+      if(this.Stopped || this.ConnectionFailed) return;
+      this.ConnectionFailed = true;
+      this.Connected = false;
+      this.CurrentState = ControllerState.Idle;
+      this.ClearTimers();
+      this.Transactions.disconnect();
+      this.CommandArray = [];
+      this.Framer.reset();
+      this.Client.destroy();
+      this.emit('ControllerUnavailable');
+      this.emit('ControllerError', AnthemControllerError.CONNECTION_ERROR, message);
+      const delay = Math.min(this.Timing.maxReconnect, this.Timing.reconnect * 2 ** Math.min(this.RetryAttempt++, 5));
+      this.ReconnectTimer = setTimeout(() => { this.ReconnectTimer = undefined; this.OpenConnection(); }, delay + Math.floor(delay * Math.random() * 0.1));
+      this.ReconnectTimer.unref();
+    }
+
+    Stop(){
+      this.Stopped = true;
+      this.ConnectionFailed = true;
+      this.Connected = false;
+      this.CurrentState = ControllerState.Idle;
+      this.ClearTimers();
+      this.Transactions?.disconnect();
+      this.Framer.reset();
+      this.CommandArray = [];
+      this.Client.destroy();
+    }
+
+    IsReady(): boolean {
+      return !this.Stopped && this.Connected && !this.Client.destroyed && this.CurrentState === ControllerState.Operation;
+    }
+
+    RunCommand(action: () => void): Promise<void> {
+      return this.Transactions.run(() => {
+        this.CapturedCommands = [];
+        try {
+          action();
+          for(const command of this.CapturedCommands) {
+            const zone = /^Z([12])(?!POW)/.exec(command);
+            if(zone && (!this.GetZonePower(Number(zone[1])) || !this.GetZone(Number(zone[1])).IsZoneConfigured())) {
+              throw new Error('Receiver zone is powered off or still starting');
+            }
+          }
+          return this.CapturedCommands;
+        } finally { this.CapturedCommands = undefined; this.CommandArray = []; }
       });
+    }
 
-      this.Client.on('error', (err) =>{
-        this.CurrentState = ControllerState.Idle;
-        this.emit('ControllerError', AnthemControllerError.CONNECTION_ERROR, err.message);
-        this.Client.destroy();
-
+    private WriteCommands(commands: string[]): Promise<void> {
+      if(!this.Connected || this.Client.destroyed || !this.Client.writable) return Promise.reject(new Error('Receiver is disconnected'));
+      const message = commands.map(command => command + ';').join('');
+      this.emit('ShowDebugInfo', 'Sending: ' + message);
+      return new Promise((resolve, reject) => {
+        this.Client.write(message, error => error ? reject(error) : resolve());
       });
+    }
 
-      this.Client.on('timeout', ()=>{
-        this.CurrentState = ControllerState.Idle;
-        this.emit('ControllerError', AnthemControllerError.CONNECTION_ERROR, 'Timeout');
-        this.Client.destroy();
-      });
+    RemoveControllingZone(zone: number){ delete this.Zones[zone]; }
 
-      this.Client.connect(this.Port, this.Host, () => {
-        // This controller supports 2 protocols:
-        // - Protocol V02 used for X40 Model Serie
-        // - Protocol V01 used for X10 and X20 Model Serie
-        // - Need Model Number to send proper commands to receiver
-        this.GetModel();
-      });
+    PublishSnapshot(){
+      if(!this.IsReady()) return;
+      this.emit('PanelBrightnessChange', this.PanelBrightness);
+      this.emit('InputChange', this.InputNameArray);
+      for(const zone of Object.values(this.Zones)) {
+        const n = zone.ZoneNumber;
+        this.emit('ZonePowerChange', n, zone.GetIsPowered());
+        this.emit('ZoneInputChange', n, zone.GetActiveInput());
+        this.emit('ZoneMutedChange', n, zone.GetIsMuted());
+        this.emit('ZoneVolumePercentageChange', n, zone.GetIsPowered() ? zone.GetVolumePercentage() : 0);
+        this.emit('ZoneARCEnabledChange', n, zone.GetActiveInputARCEnabled());
+        this.emit('ZoneALMChange', n, zone.GetALM());
+      }
     }
 
     AddControllingZone(NewZone: number, ZoneName: string, IsMainZone: boolean):boolean {
       // We can only add a new zone while the controller is Idle
-      if(this.CurrentState !== ControllerState.Idle){
+      if(this.CurrentState === ControllerState.Operation){
         return false;
       }
 
@@ -396,17 +603,10 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     // Clear the Command Buffer and send to receiver
     //
     private SendCommand(){
-
-      let CommandString = '';
-      for(let i = 0 ; i < this.CommandArray.length ; i ++){
-        CommandString = CommandString + this.CommandArray[i] + ';';
-      }
-
-      // Show extended debug information in homebridge log
-      this.emit('ShowDebugInfo', 'Sending: ' + CommandString);
-
-      this.Client.write(CommandString);
-      this.CommandArray = [];
+      const commands = this.CommandArray.splice(0);
+      if(!commands.length) return;
+      if(this.CapturedCommands) { this.CapturedCommands.push(...commands); return; }
+      void this.WriteCommands(commands).catch(error => this.Disconnect(error.message));
     }
 
     //
@@ -449,10 +649,14 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     //
     // Availability: All models supported by controller
     private SendKeepAlivePacket(){
-      setTimeout(() => {
+      clearTimeout(this.KeepAliveTimer);
+      if(!this.IsReady()) return;
+      this.KeepAliveTimer = setTimeout(() => {
+        if(!this.IsReady()) return;
         this.GetModelFromReceiver();
         this.SendCommand();
-      }, this.SocketTimeout/2);
+      }, this.Timing.keepalive);
+      this.KeepAliveTimer.unref();
     }
 
     //
@@ -478,7 +682,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
       }
 
       if(this.IsProtocolV02()){
-        if(this.ReceiverModel == AnthemReceiverModel.MRXSLM){ // MRX SLM only has an LED
+        if(this.ReceiverModel === AnthemReceiverModel.MRXSLM){ // MRX SLM only has an LED
           this.QueueCommand('GCLEDB?');
         }else{
           this.QueueCommand('GCFPB?');
@@ -487,13 +691,13 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     }
 
     SetPanelBrightness(Brightness:number){
-      if(this.ReceiverModel == AnthemReceiverModel.MRXSLM){ // MRX SLM only has an LED with four options.
+      if(this.ReceiverModel === AnthemReceiverModel.MRXSLM){ // MRX SLM only has an LED with four options.
         Brightness = Math.round(Brightness / 33);
-        this.emit('ShowDebugInfo', 'Brightness rounded: '+Brightness); 
-        Brightness = 
+        this.emit('ShowDebugInfo', 'Brightness rounded: '+Brightness);
+        Brightness =
           Brightness < 1 ? 0 :
-          Brightness < 2 ? 40 :
-          Brightness < 3 ? 80 : 100 ;
+            Brightness < 2 ? 40 :
+              Brightness < 3 ? 80 : 100 ;
         this.QueueCommand('GCLEDB' + Brightness);
         this.QueueCommand('GCLEDB?');
       }else{
@@ -556,13 +760,29 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     }
 
     SetZoneVolumePercentage(ZoneNumber:number, VolumePercentage: number){
-      this.QueueCommand('Z' + ZoneNumber + 'PVOL' + VolumePercentage);
+      const HomeKitVolume = this.Clamp(Math.round(VolumePercentage), 0, 100);
+
+      if(HomeKitVolume === 0){
+        this.QueueCommand('Z' + ZoneNumber + 'MUT1');
+        this.SendCommand();
+        return;
+      }
+
+      this.QueueCommand('Z' + ZoneNumber + 'MUT0');
+
+      if(this.UseHomeKitDbVolumeMapping){
+        const TargetDb = this.GetDbFromHomeKitVolume(HomeKitVolume);
+        this.QueueCommand('Z' + ZoneNumber + 'VOL' + TargetDb.toFixed(1));
+      } else{
+        this.QueueCommand('Z' + ZoneNumber + 'PVOL' + HomeKitVolume);
+      }
+
       this.SendCommand();
     }
 
     //
     // Function  GetNumberOfInputFromReceiver()
-    // Get nimber of input from receiver
+    // Get number of inputs from receiver
     //
     // Availability: All models supported by controller
     private GetNumberOfInputFromReceiver(){
@@ -573,7 +793,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     // Function GetInputsNameFromReceiver()
     // Get input name from receiver
     //
-    // Availability: All model
+    // Availability: All models
     //
     private GetInputsNameFromReceiver(){
 
@@ -600,7 +820,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     // Function GetZoneActiveInputFromReceiver()
     // Get zone active input
     //
-    // Availability: All model
+    // Availability: All models
     private GetZoneActiveInputFromReceiver(ZoneNumber:number){
       this.QueueCommand('Z' + ZoneNumber + 'INP?');
     }
@@ -609,7 +829,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     // Function SetZoneInput()
     // Set Zone active input
     //
-    // Availability: All model
+    // Availability: All models
     SetZoneInput(ZoneNumber: number, InputNumber: number){
       this.QueueCommand('Z' + ZoneNumber + 'INP' + InputNumber);
       this.SendCommand();
@@ -634,7 +854,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     //
     // Function GetZoneARCEnabled()
     //
-    // Availability: All model
+    // Availability: All models
     GetZoneARCEnabled(ZoneNumber:number){
 
       if(!this.Zones[ZoneNumber].GetIsMainZone()){
@@ -657,7 +877,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     //
     // Function SetZoneARCEnabled()
     //
-    // Availability: All model
+    // Availability: All models
     SetZoneARCEnabled(ZoneNumber:number, ARCEnabled:boolean){
 
       if(!this.Zones[ZoneNumber].GetIsMainZone()){
@@ -713,7 +933,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     //
     // Function SetAudioListeningMode()
     //
-    // Availability: All model
+    // Availability: All models
     SetAudioListeningMode(ZoneNumber:number, AudioMode: number){
       if(!this.Zones[ZoneNumber].GetIsMainZone()){
         this.emit('ControllerError', AnthemControllerError.COMMAND_ONLY_AVAILABLE_ON_MAIN_ZONE, '');
@@ -723,7 +943,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
       if(this.IsProtocolV02()){
         this.QueueCommand('Z' + ZoneNumber + 'ALM' + AudioMode);
       } else{
-        //
+        throw new Error('Direct listening-mode selection is unavailable on this model; use the Apple Remote cycle control');
       }
       this.SendCommand();
     }
@@ -732,7 +952,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     // Function ToggleAudioListeningMode()
     // Iterate throught inputs
     //
-    // Availability: All model
+    // Availability: All models
     ToggleAudioListeningMode(ZoneNumber:number, UP: boolean){
       if(!this.Zones[ZoneNumber].GetIsMainZone()){
         this.emit('ControllerError', AnthemControllerError.COMMAND_ONLY_AVAILABLE_ON_MAIN_ZONE, '');
@@ -761,7 +981,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     // Function GetAudioListeningMode()
     // Iterate throught inputs
     //
-    // Availability: All model
+    // Availability: All models
     GetAudioListeningMode(ZoneNumber:number){
       if(!this.Zones[ZoneNumber].GetIsMainZone()){
         this.emit('ControllerError', AnthemControllerError.COMMAND_ONLY_AVAILABLE_ON_MAIN_ZONE, '');
@@ -832,7 +1052,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     //
     // Function ToggleMute()
     //
-    // Availability: All model
+    // Availability: All models
     ToggleMute(ZoneNumber: number){
       this.QueueCommand('Z' + ZoneNumber + 'MUTt');
       this.SendCommand();
@@ -841,7 +1061,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     //
     // Function SetMute()
     //
-    // Availability: All model
+    // Availability: All models
     SetMute(ZoneNumber: number, Mute: boolean){
 
       let m = '0';
@@ -855,7 +1075,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     //
     // Function GetMute()
     //
-    // Availability: All model
+    // Availability: All models
     GetMute(ZoneNumber: number):boolean{
       return this.Zones[ZoneNumber].GetIsMuted();
     }
@@ -863,7 +1083,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     //
     // Function VolumeUp()
     //
-    // Availability: All model
+    // Availability: All models
     VolumeUp(ZoneNumber: number){
 
       if(this.IsProtocolV02()){
@@ -882,7 +1102,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     //
     // Function Volume Down()
     //
-    // Availability: All model
+    // Availability: All models
     VolumeDown(ZoneNumber: number){
 
       if(this.IsProtocolV02()){
@@ -897,9 +1117,11 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     // Function ToggleConfigMenu()
     // Show on screen configuration menu
     //
-    // Availability: All model
+    // Availability: All models
     ToggleConfigMenu(){
-      if(this.ReceiverModel == AnthemReceiverModel.MRXSLM) return; // MRX SLM Does not support on-screen config menu.
+      if(this.ReceiverModel === AnthemReceiverModel.MRXSLM) {
+        return;
+      } // MRX SLM Does not support on-screen config menu.
       this.QueueCommand('Z1SMD');
       this.SendCommand();
     }
@@ -908,16 +1130,18 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     // Function ToggleConfigMenu()
     // Show on screen configuration menu
     //
-    // Availability: All model
+    // Availability: All models
     GetConfigMenuState(){
-      if(this.ReceiverModel == AnthemReceiverModel.MRXSLM) return; // MRX SLM Does not support on-screen config menu.
+      if(this.ReceiverModel === AnthemReceiverModel.MRXSLM) {
+        return;
+      } // MRX SLM Does not support on-screen config menu.
       this.QueueCommand('Z1SMD?');
     }
 
     //
     // Function SendKey()
     //
-    // Availability: All model
+    // Availability: All models
     SendKey(ZoneNumber: number, Code: AnthemKeyCode){
       this.QueueCommand('Z'+ ZoneNumber + 'SIM'+ Code);
       this.SendCommand();
@@ -928,7 +1152,12 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     // Get Zone power status
     //
     GetZonePower(ZoneNumber: number){
-      return this.Zones[ZoneNumber].GetIsPowered();
+      const Zone = this.Zones[ZoneNumber];
+      if(Zone === undefined){
+        return false;
+      }
+
+      return Zone.GetIsPowered();
     }
 
     //
@@ -936,25 +1165,10 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     // Set receiver model from string received from receiver
     //
     private SetModel(ModelString: string){
-
-      // Check for extra white space at the end of ModelString
-      let ModifiedModelString = ModelString;
-      if(ModifiedModelString.slice(ModifiedModelString.length-1) === ' '){
-        ModifiedModelString = ModifiedModelString.slice(0, ModifiedModelString.length-1);
-      }
-
-      for(let i = 0 ; i < AllAnthemReceiverModel.length ; i++){
-        if(ModifiedModelString === AllAnthemReceiverModel[i]){
-          // Found a match
-          this.ReceiverModel = AllAnthemReceiverModel[i];
-          return;
-        }
-      }
-
-      // No match.
-      // For debug purpose, asssume model MRX 740
-      this.emit('ControllerError', AnthemControllerError.INVALID_MODEL_STRING_RECEIVED, ModifiedModelString);
-      this.ReceiverModel = AnthemReceiverModel.MRX740;
+      const model = capabilities(ModelString).model as AnthemReceiverModel;
+      const changed = this.ReceiverModel !== model;
+      this.ReceiverModel = model;
+      if(changed) this.emit('ModelDetected', model);
     }
 
     //
@@ -1023,10 +1237,24 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
     // Process data received from receiver
     //
     private AnalyseResponse(Data: Buffer){
-      const SplitString = Data.toString().split(';');
+      let replies: string[];
+      try { replies = this.Framer.push(Data); }
+      catch(error) { this.Disconnect(error instanceof Error ? error.message : 'Invalid receiver data'); return; }
+      for(const response of replies) {
+        try {
+          validateReply(response);
+          this.ProcessResponse(response);
+          this.Transactions.receive(response);
+        } catch(error) {
+          const message = error instanceof Error ? error.message : 'Invalid receiver response';
+          this.emit('ControllerError', AnthemControllerError.INVALID_COMMAND, message);
+          if(response.startsWith('IDM')) this.Disconnect(message);
+        }
+      }
+    }
 
-      for(let i = 0 ; i < SplitString.length - 1 ; i ++){
-        let Response = SplitString[i];
+    private ProcessResponse(Response: string){
+
 
         this.emit('ShowDebugInfo', 'Reading: "' + Response + '"');
 
@@ -1073,19 +1301,20 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
           // Get LED Brightness for MRX SLM
           if(Response.substring(0, 6) === 'GCLEDB' ){
             this.PanelBrightness = Number(Response.substring(6, Response.length));
-            this.PanelBrightness = 
-              this.PanelBrightness == 0 ? 0 :
-              this.PanelBrightness == 40 ? 33 :
-              this.PanelBrightness == 80 ? 66 : 100; // Map request and response to four brightness values.
+            this.PanelBrightness =
+              this.PanelBrightness === 0 ? 0 :
+                this.PanelBrightness === 40 ? 33 :
+                  this.PanelBrightness === 80 ? 66 : 100; // Map request and response to four brightness values.
             if(this.CurrentState === ControllerState.Operation){
               this.emit('PanelBrightnessChange', this.PanelBrightness);
             }
           }
 
           // Get Dolby Post Processing
-          if(Response.substring(0, 2) === 'IS' && Response.substring(3, 5) === 'DV'){
-            const Input = Number(Response[2]);
-            const DolbyAudioMode = Number(Response[5]);
+          const dolby = /^IS(\d+)DV([0-3])$/.exec(Response);
+          if(dolby){
+            const Input = Number(dolby[1]);
+            const DolbyAudioMode = Number(dolby[2]);
 
             for(const ZoneNumber in this.Zones){
               const Zone = this.Zones[ZoneNumber];
@@ -1107,10 +1336,11 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
           for(const ZoneNumber in this.Zones){
             const Zone = this.Zones[ZoneNumber];
             if(Response.substring(0, 5) === ('Z' + ZoneNumber + 'POW')){
+              const wasPowered = Zone.GetIsPowered();
               Zone.SetIsPowered(Response[5] === '1');
 
               // Update zone info when power is on
-              if(Zone.GetIsPowered()){
+              if(Zone.GetIsPowered() && (!wasPowered || this.CurrentState === ControllerState.Configure)){
                 this.UpdateOnZonePower(Number(ZoneNumber));
               }
 
@@ -1126,7 +1356,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
           for(const ZoneNumber in this.Zones){
             const Zone = this.Zones[ZoneNumber];
             if(Response.substring(0, 5) === ('Z' + ZoneNumber + 'ALM')){
-              Zone.SetALM(Number(Response[5]));
+              Zone.SetALM(Number(Response.slice(5)));
               if(this.CurrentState === ControllerState.Operation){
                 this.emit('ZoneALMChange', Number(ZoneNumber), Zone.GetALM());
               }
@@ -1151,7 +1381,13 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
           for(const ZoneNumber in this.Zones){
             const Zone = this.Zones[ZoneNumber];
             if(Response.substring(0, 6) === ('Z' + ZoneNumber + 'PVOL')){
-              Zone.SetVolumePercentage(Number(Response.substring(6, Response.length)));
+              const ReceiverVolumePercent = Number(Response.substring(6, Response.length));
+              if(this.UseHomeKitDbVolumeMapping){
+                const VolumeDb = this.GetReceiverDbFromPercent(ReceiverVolumePercent);
+                Zone.SetVolumePercentage(this.GetHomeKitVolumeFromDb(VolumeDb));
+              } else{
+                Zone.SetVolumePercentage(ReceiverVolumePercent);
+              }
 
               if(this.CurrentState === ControllerState.Operation){
                 this.emit('ZoneVolumePercentageChange', Number(ZoneNumber), Zone.GetVolumePercentage());
@@ -1165,40 +1401,45 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
             const Zone = this.Zones[ZoneNumber];
             if(Response.substring(0, 5) === ('Z' + ZoneNumber + 'VOL')){
               Zone.SetVolume(Number(Response.substring(5, Response.length)));
-            }
-          }
 
-          // Get Input Name
-          if(Response.substring(0, 2) === 'IS'){
-            const TempString = Response.substring(2, Response.length);
-            // Find position of firs 'IN' in string
-            for(let i = 0 ; i < Response.length-2; i++){
-              if(TempString.substring(i, i+2) === 'IN'){
-                const InputNumber = Number(TempString.substring(0, i));
-                let Name = TempString.substring(i+2, TempString.length);
-                Name = this.ReceiverModel == AnthemReceiverModel.MRXSLM ? Buffer.from(Name, 'hex').toString() : Name;
-                this.InputNameArray[InputNumber-1] = Name;
+              if(this.UseHomeKitDbVolumeMapping){
+                Zone.SetVolumePercentage(this.GetHomeKitVolumeFromDb(Zone.GetVolume()));
+
                 if(this.CurrentState === ControllerState.Operation){
-                  if(InputNumber === this.InputNameArray.length){
-                    if(this.GetInputHasChange()){
-                      this.emit('InputChange', this.InputNameArray);
-                    }
-                  }
-                  break;
+                  this.emit('ZoneVolumePercentageChange', Number(ZoneNumber), Zone.GetVolumePercentage());
                 }
               }
             }
           }
 
-          // Get Input Name from older dervice function
+          // Protocol V02 input names (the name itself may contain "IN").
+          const inputName = /^IS(\d+)IN(.*)$/.exec(Response);
+          if(inputName){
+            const InputNumber = Number(inputName[1]);
+            if(InputNumber > this.InputNameArray.length) throw new Error('Input name arrived without a valid input count');
+            let Name = inputName[2];
+            if(this.ReceiverModel === AnthemReceiverModel.MRXSLM) {
+              if(!/^(?:[0-9a-fA-F]{2})*$/.test(Name)) throw new Error('Invalid SLM input name encoding');
+              Name = Buffer.from(Name, 'hex').toString('utf8');
+            }
+            if(!Number.isInteger(InputNumber) || InputNumber < 1 || InputNumber > this.InputNameArray.length) throw new Error('Invalid input-name identifier');
+            this.InputNameArray[InputNumber - 1] = Name;
+            if(this.CurrentState === ControllerState.Operation && this.IsAllInputConfigured() && this.GetInputHasChange()) {
+              this.InputNameArrayOld = [...this.InputNameArray];
+              this.emit('InputChange', this.InputNameArray);
+            }
+          }
+
+          // Get input name from older device function
           if(Response.substring(0, 3) === 'ISN'){
             const InputNumber = Number(Response.substring(3, 5));
             const Name = Response.substring(5, Response.length);
 
+            if(!Number.isInteger(InputNumber) || InputNumber < 1 || InputNumber > this.InputNameArray.length) throw new Error('Invalid input-name identifier');
             this.InputNameArray[InputNumber - 1] = Name;
 
             if(this.CurrentState === ControllerState.Operation){
-              if(InputNumber === this.InputNameArray.length){
+              if(this.IsAllInputConfigured()){
                 if(this.GetInputHasChange()){
                   this.emit('InputChange', this.InputNameArray);
                 }
@@ -1243,8 +1484,9 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
           for(const ZoneNumber in this.Zones){
             const Zone = this.Zones[ZoneNumber];
             if(Zone.GetIsMainZone() && this.IsProtocolV02()){
-              if(Response.substring(0, 6) === ('IS' + Zone.GetActiveInput() + 'ARC')){
-                const ARCEnabled = Response[6] === '1';
+              const arc = /^IS(\d+)ARC([01])$/.exec(Response);
+              if(arc && Number(arc[1]) === Zone.GetActiveInput()){
+                const ARCEnabled = arc[2] === '1';
                 Zone.SetActiveInputARCEnabled(ARCEnabled);
                 this.emit('ZoneARCEnabledChange', Number(ZoneNumber), ARCEnabled);
                 break;
@@ -1255,7 +1497,7 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
           // Get Zone ARC Enabled ProtocolV01
           for(const ZoneNumber in this.Zones){
             const Zone = this.Zones[ZoneNumber];
-            if(Response.substring(0, 5) === ('Z' + ZoneNumber + 'ARC')){
+            if(new RegExp('^Z' + ZoneNumber + 'ARC[01]$').test(Response)){
               const ARCEnabled = Response[5] === '1';
               Zone.SetActiveInputARCEnabled(ARCEnabled);
               this.emit('ZoneARCEnabledChange', Number(ZoneNumber), ARCEnabled);
@@ -1296,13 +1538,16 @@ export class AnthemController extends TypedEmitter<AnthemControllerEvent> {
             ){
               // Panel is configured, now ready for operation
               this.CurrentState = ControllerState.Operation;
+              clearTimeout(this.HandshakeTimer);
+              this.StableTimer = setTimeout(() => { this.RetryAttempt = 0; }, 60000);
+              this.StableTimer.unref();
               this.emit('ControllerReadyForOperation');
+              this.PublishSnapshot();
 
               // Start keep alice process (GetModel)
               this.SendKeepAlivePacket();
             }
           }
         }
-      }
     }
 }

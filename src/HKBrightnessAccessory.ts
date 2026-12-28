@@ -1,6 +1,6 @@
-import { Service } from 'homebridge';
-import { AnthemController} from './AnthemController';
-import { AnthemReceiverHomebridgePlatform } from './platform';
+import type { Service } from 'homebridge';
+import type { AnthemController} from './AnthemController';
+import type { AnthemReceiverHomebridgePlatform } from './platform';
 import { HKAccessory } from './HKAccessory';
 
 export class HKBrightnessAccessory extends HKAccessory {
@@ -26,10 +26,10 @@ export class HKBrightnessAccessory extends HKAccessory {
       .setCharacteristic(this.platform.Characteristic.SerialNumber, Controller.SerialNumber + ' Brightness');
 
     this.service.getCharacteristic(this.platform.Characteristic.On)
-      .onSet(this.SetPanelOn.bind(this));
+      .onSet(value => this.platform.HandleSet(() => this.SetPanelOn(value)));
 
     this.service.getCharacteristic(this.platform.Characteristic.Brightness)
-      .onSet(this.SetPanelBrightness.bind(this));
+      .onSet(value => this.platform.HandleSet(() => this.SetPanelBrightness(value)));
 
     this.Controller.on('PanelBrightnessChange', (Brightness:number)=> {
       this.service.getCharacteristic(this.platform.Characteristic.On).updateValue(Brightness > 0);
@@ -37,11 +37,11 @@ export class HKBrightnessAccessory extends HKAccessory {
     });
 
     this.Controller.on('ZonePowerChange', ( ) => {
-      // Power off panel accessory if all zone are off
+      // Power off panel accessory if all zones are off
       if(this.AllZonesOff()){
         this.PanelBrightnessOn = false;
         this.service.getCharacteristic(this.platform.Characteristic.On).updateValue(false);
-        this.service.getCharacteristic(this.platform.Characteristic.Brightness).updateValue(false);
+        this.service.getCharacteristic(this.platform.Characteristic.Brightness).updateValue(0);
       }
     });
   }
@@ -50,7 +50,7 @@ export class HKBrightnessAccessory extends HKAccessory {
 
     // If configured zones are powered off, cannot change brightness level
     if(this.AllZonesOff()){
-      this.platform.log.error('Brightness Accessory' +': Cannot change brightness level, zone are not powered on');
+      this.platform.log.error('Brightness Accessory' +': Cannot change brightness level, zones are not powered on');
       setTimeout(() => {
         this.service.getCharacteristic(this.platform.Characteristic.On).updateValue(false);
         this.service.getCharacteristic(this.platform.Characteristic.Brightness).updateValue(0);
@@ -62,7 +62,7 @@ export class HKBrightnessAccessory extends HKAccessory {
   }
 
   AllZonesOff(){
-    let isSLM = this.Controller.ReceiverModel == 'MRX SLM';
+    const isSLM = this.Controller.ReceiverModel === 'MRX SLM';
     return !isSLM ? !this.Controller.GetZonePower(1) && !this.Controller.GetZonePower(2) : !this.Controller.GetZonePower(1);
   }
 
@@ -72,7 +72,7 @@ export class HKBrightnessAccessory extends HKAccessory {
 
     // If configured zones are powered off, cannot change accessory stage
     if(this.AllZonesOff()){
-      this.platform.log.error('Brightness Accessory' +': Cannot change status, zone are not powered on');
+      this.platform.log.error('Brightness Accessory' +': Cannot change status, zones are not powered on');
       setTimeout(() => {
         this.service.getCharacteristic(this.platform.Characteristic.On).updateValue(false);
         this.service.getCharacteristic(this.platform.Characteristic.Brightness).updateValue(0);
